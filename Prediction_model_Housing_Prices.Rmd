@@ -1,0 +1,630 @@
+---
+title: "Prediction_model_Housing_Prices"
+output: html_document
+date: "2025-12-02"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+
+## Full Run Time: 3 min
+
+# Load required libraries:
+# - tidyverse: data manipulation and wrangling
+# - randomForest: building Random Forest regression models
+# - glmnet: LASSO regression and cross-validation
+# - xgboost: building xgboost models
+
+library(tidyverse)
+library(randomForest)
+library(caret)
+library(glmnet)
+library(xgboost)
+library(Matrix)
+
+
+# Read historic property data used for model training (includes known sale prices)
+getwd()
+
+housing_data <- read.csv('historic_property_data.csv')
+
+predict_property_data  <- read.csv("predict_property_data.csv")
+
+head(housing_data)
+
+names(housing_data) 
+
+```
+
+```{r}
+
+# Explore dataset structure to understand variable types, missing values, and ranges
+
+summary(housing_data)
+dim(housing_data)
+str(housing_data)
+
+```
+
+```{r}
+
+# Data cleaning:
+# - Drop columns related to property characteristics that are incomplete or not required
+# - Keep only arms-length transactions to ensure sale prices reflect true market value
+
+cols_drop <- c("char_apts","char_attic_fnsh","char_porch","char_renovation","char_tp_dsgn","char_tp_plan","char_site","char_repair_cnd",
+               "char_cnst_qlty"
+               )
+
+
+housing_train <- housing_data %>%
+  filter(ind_arms_length == TRUE) %>%
+  select(-all_of(cols_drop)) 
+
+head(housing_train)
+
+summary(housing_train)
+dim(housing_train)
+str(housing_train)
+```
+
+## LASSO REGRESSION
+
+```{r}
+
+# Select predictor variables for LASSO based on domain knowledge and variable completeness
+# LASSO will later be used to identify the most influential predictors by shrinking weak variables to zero
+
+Pred_var <- c(
+"sale_price",
+"char_bldg_sf",
+"char_age",
+"char_air",
+"char_beds",
+"char_fbath",
+"char_frpl",
+"char_gar1_area",
+"char_gar1_att",
+"char_gar1_size",
+"char_hbath",
+"char_hd_sf",
+"char_heat",
+"char_oheat",
+"char_rooms",
+"econ_midincome",
+"geo_black_perc",
+"geo_floodplain",
+"geo_his_perc",
+"geo_municipality",
+"geo_ohare_noise",
+"geo_other_perc",
+"geo_white_perc",
+"geo_withinmr100",
+"geo_withinmr101300",
+"ind_garage",
+"geo_fs_flood_risk_direction",
+"geo_fs_flood_factor",
+"geo_school_elem_district",
+"geo_school_hs_district",
+"geo_asian_perc",
+"geo_tract_pop")
+
+housing_model <- housing_train%>%
+  select(Pred_var)
+
+head(housing_model)
+
+summary(housing_model)
+dim(housing_model)
+str(housing_model)
+```
+
+# Prepare modeling dataset
+
+```{r}
+
+# - Create log(sale_price) to stabilize variance and improve model fit
+# - Convert categorical/ordinal variables to factors for modeling
+# - Remove rows with missing values
+# - Remove raw sale_price (the log version is the model target)
+
+housing_model <- housing_model %>%
+  mutate(log_sale_price = log(sale_price),
+         char_air = as.factor(char_air),
+         char_gar1_area = as.factor(char_gar1_area),
+         char_gar1_att = as.factor(char_gar1_att),
+         char_gar1_size = as.factor(char_gar1_size),
+         char_heat = as.factor(char_heat),
+         char_oheat = as.factor(char_oheat),
+         geo_floodplain = as.factor(geo_floodplain),
+         geo_ohare_noise = as.factor(geo_ohare_noise),
+         geo_withinmr100 = as.factor(geo_withinmr100),
+         geo_withinmr101300 = as.factor(geo_withinmr101300),
+         ind_garage = as.factor(ind_garage),
+         geo_municipality = as.factor(geo_municipality),
+         geo_school_elem_district = as.factor(geo_school_elem_district),
+         geo_school_hs_district = as.factor(geo_school_hs_district)
+         )%>%
+  drop_na()%>%
+  select(-sale_price)
+  
+
+summary(housing_model)
+dim(housing_model)
+str(housing_model)
+
+```
+
+## Train/Test Split
+
+```{r}
+
+# Split the dataset into 80% training and 20% testing for model evaluation
+set.seed(2929)
+split <- sample(seq_len(nrow(housing_model)),size = 0.8 * (nrow(housing_model)))
+
+train <- housing_model[split,]
+test <- housing_model[-split,]
+
+dim(train)
+
+dim(test)
+
+```
+
+# Lasso Regression Model
+
+```{r}
+
+# Convert data to model matrix format (required by glmnet) and create dummy variables
+
+mtx_trn <- model.matrix(log_sale_price~0+.,data = train)
+
+mtx_tst <- model.matrix(log_sale_price~0+.,data = test)
+
+# fitting the model 
+# Fit LASSO regression (alpha=1) with 5-fold cross-validation.
+las_reg <- cv.glmnet(x = mtx_trn,y = train$log_sale_price, alpha = 1, nfolds = 5, standardize = TRUE)
+
+# Lambda values
+
+# lambda.min: value giving the minimum cross-validated MSE
+# lambda.1se: simpler model within one standard error of the minimum MSE
+las_reg$lambda
+
+lambda_min  <- las_reg$lambda.min
+lambda_1se  <- las_reg$lambda.1se
+
+lambda_min
+lambda_1se 
+
+# Displaying coefficients
+coef(las_reg, s = lambda_min)
+
+
+```
+
+## Test Set Prediction, MSE (Log Scale), and RMSE (Dollar Scale)
+
+```{r}
+# Predict on the test set
+
+dim(mtx_trn)
+dim(mtx_tst)
+
+pred_test_log <- predict(las_reg, newx = mtx_tst , s=lambda_min)
+
+pred_test <- as.numeric(pred_test_log)
+
+# Compute MSE on the log scale
+
+mse_log <- las_reg$cvm[las_reg$lambda == lambda_min]
+rmse_log <- sqrt(mean((pred_test_log - test$log_sale_price)^2))
+
+cat("Lasso regression test log MSE =", mse_log, "\n")
+cat("Lasso regression test log RMSE =", rmse_log, "\n")
+
+
+# Convert predictions back to dollar values and compute RMSE to interpret errors in sale price units
+pred_price_test <- exp(pred_test_log)
+actual_price_test <- exp(test$log_sale_price)
+
+mse_dollar <- mean((pred_price_test - actual_price_test)^2)
+rmse_dollar <- sqrt(mean((pred_price_test - actual_price_test)^2))
+
+
+cat("Lasso regression test MSE =", mse_dollar, "\n")
+cat("Lasso regression test RMSE =", rmse_dollar, "\n")
+
+# Prediction errors
+errors_las <- test$log_sale_price - pred_test_log                 # raw errors
+abs_errors_las <- abs(errors_las)                    # absolute errors
+pct_errors_las <- abs_errors_las / pred_test_log            # percentage errors
+
+
+# Summary statistics
+error_summary_las <- data.frame(
+  model        = 'Lasso',
+  'RMSE log of sale price' = rmse_log,
+  'RMSE sale price' = rmse_dollar,
+  'MSE log of sale price' = mse_log,
+  'MSE sale price' = mse_dollar,
+  MAE          = mean(abs_errors_las),
+  Median_AE    = median(abs_errors_las),
+  SD_Error     = sd(errors_las),
+  Mean_Error   = mean(errors_las),
+  Median_Error = median(errors_las)
+)
+
+# Percentile breakdown
+error_quantiles_las <- quantile(abs_errors_las, probs = c(0.10,0.25,0.50,0.75,0.90))
+
+# Print results
+error_summary_las
+error_quantiles_las
+
+
+```
+
+## RANDOM FOREST MODEL
+
+```{r}
+
+# Select variables suitable for Random Forest, using variables with fewer categories and fewer missing values
+
+housing_model_rf <- housing_train %>%
+  select(
+    sale_price,
+    char_hd_sf, char_bldg_sf,
+    char_rooms, char_beds,
+    char_fbath, char_hbath,
+    char_age,
+    char_use, char_type_resd,
+    econ_tax_rate, econ_midincome
+  )
+
+summary(housing_model_rf)
+dim(housing_model_rf)
+str(housing_model_rf)
+
+```
+
+```{r}
+# Convert categorical predictors to factors and create log-transformed target
+housing_model_rf <- housing_model_rf %>%
+  mutate(
+    log_sale_price = log(sale_price),
+    char_use        = as.factor(char_use),
+    char_type_resd  = as.factor(char_type_resd)
+  )%>%
+  drop_na() %>%
+  select(-sale_price)
+
+summary(housing_model_rf)
+dim(housing_model_rf)
+str(housing_model_rf)
+
+```
+
+```{r}
+# Create 80/20 train-test split for RF evaluation
+set.seed(1212)
+
+split_rf <- sample(seq_len(nrow(housing_model_rf)),size = 0.8 * (nrow(housing_model_rf)))
+
+train_rf <- housing_model_rf[split_rf,]
+test_rf <- housing_model_rf[-split_rf,]
+
+dim(train_rf)
+
+dim(test_rf)
+
+```
+
+```{r}
+
+# Random Forest cannot efficiently handle factors with extremely high cardinality
+# Drop categorical variables with more than 53 unique levels to avoid model failure or overfitting
+
+too_many_levels <- sapply(train_rf, function(x) is.factor(x) && nlevels(x) > 53)
+cat("Dropping high-cardinality factors:\n")
+print(names(too_many_levels)[too_many_levels])
+
+train_rf <- train_rf[, !too_many_levels, drop = FALSE]
+test_rf  <- test_rf[, !too_many_levels,  drop = FALSE]
+
+# Determine number of predictors for RF
+num_p <- ncol(train_rf) - 1
+cat("Number of predictors used in RF:", num_p, "\n")
+ 
+# Choose mtry using rule of thumb for regression: floor(sqrt(p))
+mtry_rf <- floor(sqrt(num_p))
+cat("mtry for RF:", mtry_rf, "\n")
+
+```
+
+```{r}
+# Fit Random Forest model
+set.seed(1212)
+
+rf_model <- randomForest(
+  log_sale_price ~ .,
+  data       = train_rf,
+  mtry       = mtry_rf,
+  ntree      = 50,
+  importance = TRUE
+)
+
+print(rf_model)
+
+```
+
+```{r}
+
+# Evaluate Random Forest model on test set
+
+cat("Computing test MSE...\n")
+
+rf_pred_test_log <- predict(rf_model, newdata = test_rf)
+
+
+# MSE on log scale
+ 
+mse_rf_log <- mean((test_rf$log_sale_price - rf_pred_test_log)^2)
+rmse_rf_log <- sqrt(mean((test_rf$log_sale_price - rf_pred_test_log)^2))
+ 
+cat("Random Forest test log MSE =", mse_rf_log, "\n")
+cat("Random Forest test log RMSE =", rmse_rf_log, "\n")
+
+# Convert predictions back to dollars and compute RMSE.
+
+pred_price_test_rf <- exp(rf_pred_test_log)
+actual_price_test_rf <- exp(test_rf$log_sale_price)
+
+
+mse_dollar_rf <- mean((pred_price_test_rf - actual_price_test_rf)^2)
+rmse_dollar_rf <- sqrt(mean((pred_price_test_rf - actual_price_test_rf)^2))
+
+cat("Random Forest test MSE =", mse_dollar_rf, "\n")
+cat("Random Forest test RMSE =", rmse_dollar_rf, "\n")
+
+
+# Detailed Error Metrics for Random Forest model
+# Prediction errors
+errors_rf <- test_rf$log_sale_price - rf_pred_test_log                 # raw errors
+abs_errors_rf <- abs(errors_rf)                    # absolute errors
+pct_errors_rf <- abs_errors_rf / rf_pred_test_log            # percentage errors
+
+# Summary statistics
+error_summary_rf <- data.frame(
+  model        = 'Random Forest',
+  'RMSE log of sale price' = rmse_rf_log,
+  'RMSE sale price' = rmse_dollar_rf,
+  'MSE log of sale price' = mse_rf_log,
+  'MSE sale price' = mse_dollar_rf,
+  MAE          = mean(abs_errors_rf),
+  Median_AE    = median(abs_errors_rf),
+  SD_Error     = sd(errors_rf),
+  Mean_Error   = mean(errors_rf),
+  Median_Error = median(errors_rf)
+)
+
+# Percentile breakdown
+error_quantiles_rf <- quantile(abs_errors_rf, probs = c(0.10,0.25,0.50,0.75,0.90))
+
+# Print results
+error_summary_rf
+error_quantiles_rf
+
+
+```
+
+## XGBOOST MODEL
+
+```{r}
+
+# Creating a dataset for xgboost model with a different set of predictors than before
+
+# Remove high-cardinality categorical variables (those with 20+ unique levels)
+housing_model_xg <- housing_train[, sapply(housing_train, function(x) {
+  if(is.numeric(x)) TRUE else length(unique(x)) < 20
+})]
+
+# Remove GEO and ECON variables (not used in earlier models)
+housing_model_xg <- housing_model_xg[, !grepl("^geo_|^econ_", names(housing_model_xg))]
+
+housing_model_xg <- housing_model_xg %>%
+  mutate(log_sale_price = log(sale_price)) %>%
+  select(-c(sale_price,ind_arms_length))
+
+# Check remaining variables
+length(names(housing_model_xg))
+names(housing_model_xg)
+str(housing_model_xg)
+```
+
+```{r}
+# Impute remaining missing values
+for (col in names(housing_model_xg)) {
+  if (is.numeric(housing_model_xg[[col]])) {
+    housing_model_xg[[col]][is.na(housing_model_xg[[col]])] <- median(housing_model_xg[[col]], na.rm = TRUE)
+  } else {
+    mode_val <- names(sort(table(housing_model_xg[[col]]), decreasing = TRUE))[1]
+    housing_model_xg[[col]][is.na(housing_model_xg[[col]])] <- mode_val
+  }
+}
+
+# Create model matrix
+y <- housing_model_xg$log_sale_price
+X <- model.matrix(log_sale_price ~ ., data = housing_model_xg)[, -1]
+
+# Train-test split
+sample_idx <- sample(1:nrow(X), size = 0.8*nrow(X))
+train_x <- X[sample_idx, ]
+train_y <- y[sample_idx]
+test_x  <- X[-sample_idx, ]
+test_y  <- y[-sample_idx]
+
+dtrain <- xgb.DMatrix(data = train_x, label = train_y)
+dtest  <- xgb.DMatrix(data = test_x, label = test_y)
+
+#Train XGBoost model
+params <- list(
+  objective = "reg:squarederror",
+  eta = 0.05,
+  max_depth = 6,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+xgb_model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 600,
+  watchlist = list(train = dtrain, test = dtest),
+  print_every_n = 50,
+  early_stopping_rounds = 50
+)
+```
+
+```{r}
+# Evaluate MSE and RMSE
+test_pred_log <- predict(xgb_model, dtest)
+
+pred_price_test_xg <- exp(test_pred_log)
+actual_price_test_xg <- exp(test_y)
+
+MSE_log_xgb <- mean((test_pred_log - test_y)^2)
+rmse_log_xgb <- sqrt(mean((test_pred_log - test_y)^2))
+
+cat("xgboost test log MSE =", MSE_log_xgb, "\n")
+cat("xgboost test log RMSE =", rmse_log_xgb, "\n")
+
+mse_dollar_xgb <- mean((pred_price_test_xg - actual_price_test_xg)^2)
+rmse_dollar_xgb <- sqrt(mean((pred_price_test_xg - actual_price_test_xg)^2))
+
+
+cat("xgboost test MSE =", mse_dollar_xgb, "\n")
+cat("xgboost test RMSE =", rmse_dollar_xgb, "\n")
+
+
+# Detailed Error Metrics for XGBoost
+# Prediction errors
+errors <- test_pred_log - test_y                 # raw errors
+abs_errors <- abs(errors)                    # absolute errors
+pct_errors <- abs_errors / test_y            # percentage errors
+
+# Summary statistics
+error_summary <- data.frame(
+  model        = 'XGboost',
+    'RMSE log of sale price' = rmse_log_xgb,
+  'RMSE sale price' = rmse_dollar_xgb,
+  'MSE log of sale price' = MSE_log_xgb,
+  'MSE sale price' = mse_dollar_xgb,
+  MAE          = mean(abs_errors),
+  Median_AE    = median(abs_errors),
+  SD_Error     = sd(errors),
+  Mean_Error   = mean(errors),
+  Median_Error = median(errors)
+)
+
+# Percentile breakdown
+error_quantiles <- quantile(abs_errors, probs = c(0.10,0.25,0.50,0.75,0.90))
+
+# Print results
+error_summary
+error_quantiles
+
+
+
+
+```
+
+```{r}
+# Load prediction dataset
+predict_data <- read.csv("predict_property_data.csv")
+
+# Save pid before filtering
+pid_vector <- predict_data$pid
+
+# Keep only training predictors (same columns as housing_model_xg minus sale_price)
+predict_data <- predict_data[, names(housing_model_xg)[names(housing_model_xg) != "log_sale_price"]]
+
+# Reattach pid
+predict_data$pid <- pid_vector
+
+
+# Fix categorical levels to match training
+for (col in names(predict_data)) {
+  
+  # Numeric columns (match training)
+  if (is.numeric(housing_model_xg[[col]])) {
+    predict_data[[col]] <- as.numeric(predict_data[[col]])
+    predict_data[[col]][is.na(predict_data[[col]])] <- median(housing_model_xg[[col]], na.rm = TRUE)
+  
+  # Categorical columns
+  } else {
+    # Convert to character
+    predict_data[[col]] <- as.character(predict_data[[col]])
+    
+    # Replace NAs with "Unknown"
+    predict_data[[col]][is.na(predict_data[[col]])] <- "Unknown"
+    
+    # Replace unseen categories with "Unknown"
+    allowed_levels <- unique(housing_model_xg[[col]])
+    predict_data[[col]][!(predict_data[[col]] %in% allowed_levels)] <- "Unknown"
+    
+    # Convert to factor with same levels + Unknown
+    predict_data[[col]] <- factor(
+      predict_data[[col]],
+      levels = c(allowed_levels, "Unknown")
+    )
+  }
+}
+
+# Fix single-level factors (model.matrix cannot handle them)
+for (col in names(predict_data)) {
+  if (is.factor(predict_data[[col]])) {
+    if (length(levels(predict_data[[col]])) < 2) {
+      # Convert to numeric column of zeros
+      predict_data[[col]] <- as.numeric(0)
+    }
+  }
+}
+
+
+# Create model matrix for prediction (drop pid)
+X_pred <- model.matrix(~ . - pid, data = predict_data)[, -1]
+
+
+# Align prediction features to training features
+all_cols <- colnames(train_x)
+
+# Create a zero-filled matrix with the same shape as training data
+X_pred_aligned <- matrix(0, nrow = nrow(X_pred), ncol = length(all_cols))
+colnames(X_pred_aligned) <- all_cols
+
+# Fill available columns
+common_cols <- intersect(all_cols, colnames(X_pred))
+X_pred_aligned[, common_cols] <- X_pred[, common_cols]
+
+# Convert to xgb.DMatrix
+dpred <- xgb.DMatrix(data = X_pred_aligned)
+
+
+# Generate predictions
+pred_values <- predict(xgb_model, dpred)
+
+
+# Export CSV
+assessed_value <- data.frame(
+  pid = pid_vector,
+  assessed_value = exp(pred_values)
+)
+
+write.csv(assessed_value, "assessed_value.csv", row.names = FALSE)
+
+```
